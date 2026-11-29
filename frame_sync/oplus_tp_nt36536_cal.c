@@ -22,7 +22,6 @@
  */
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
-#include <linux/kallsyms.h>
 #include <linux/module.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -54,25 +53,6 @@ static char tp_mod_name[40];
 static char tp_sym_name[32];
 static struct kprobe tp_kp;
 static volatile int tp_ok;
-
-struct tp_sym_look {
-	const char *mod;
-	const char *sym;
-	unsigned long addr;
-};
-
-static int tp_sym_cb(void *data, const char *name, struct module *mod,
-		     unsigned long addr)
-{
-	struct tp_sym_look *l = data;
-
-	if (mod && mod->name && name &&
-	    strcmp(name, l->sym) == 0 && strcmp(mod->name, l->mod) == 0) {
-		l->addr = addr;
-		return 1;	/* 命中即停 */
-	}
-	return 0;
-}
 
 /* ---- 定向修正状态（全部 spinlock 保护） ---- */
 static volatile int tp_aim_on;          /* 定向修正总开关 */
@@ -208,7 +188,8 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 int oplus_tp_cal_init(void)
 {
 	int i;
-	struct tp_sym_look look;
+	struct module *mod;
+	unsigned long addr = 0;
 
 	for (i = 0; i < (int)sizeof(tp_mod_x); i++)
 		tp_mod_name[i] = (char)(tp_mod_x[i] ^ 0x5A);
@@ -217,18 +198,28 @@ int oplus_tp_cal_init(void)
 		tp_sym_name[i] = (char)(tp_sym_x[i] ^ 0x5A);
 	tp_sym_name[sizeof(tp_sym_x)] = '\0';
 
-	/* 在指定模块内精确解析符号地址（kallsyms_lookup_name 只给首个匹配，
-	 * 4 个 novatek 模块重名时会挂错模块；回调里用模块名过滤保证唯一）。
-	 * 触摸驱动若比本模块晚加载，这里 addr=0，由 TP_AIM 开启时重试。 */
-	look.mod = tp_mod_name;
-	look.sym = tp_sym_name;
-	look.addr = 0;
-	kallsyms_on_each_symbol(tp_sym_cb, &look);
-	if (!look.addr)
+	/* 在目标模块的完整符号表里精确定位函数地址。
+	 * 不用 kallsyms_lookup_name / kallsyms_on_each_symbol：
+	 * nvt_get_touch_points 在 4 个 novatek 触摸模块里都有，按名解析只会命中
+	 * 首个（nt36672c，非本机活跃模块），kprobe 会挂到死代码上导致自瞄无声失效。
+	 * find_module 按名锁定模块（本机活跃触摸驱动 = nt36536，dmesg 实证），
+	 * 再扫 mod->symtab（含本地符号）得到唯一地址。
+	 * 触摸驱动若比本模块晚加载，这里 mod 为 NULL，由 TP_AIM 开启时重试。 */
+	mod = find_module(tp_mod_name);
+	if (!mod)
+		return 0;
+	for (i = 0; i < mod->num_symtab; i++) {
+		if (mod->symtab[i].name &&
+		    strcmp(mod->symtab[i].name, tp_sym_name) == 0) {
+			addr = mod->symtab[i].value;
+			break;
+		}
+	}
+	if (!addr)
 		return 0;
 
 	memset(&tp_kp, 0, sizeof(tp_kp));
-	tp_kp.addr = (kprobe_opcode_t *)look.addr;
+	tp_kp.addr = (kprobe_opcode_t *)addr;
 	tp_kp.pre_handler = tp_event_pre;
 
 	if (register_kprobe(&tp_kp) != 0)
