@@ -38,12 +38,15 @@
 #define TP_DEADZONE     8             /* 目标距准心 < 此值(12位域) 停止修正 */
 #define TP_STEP_MAX     128           /* 每次修正步长上限(12位域)；×str% 缩放 */
 #define TP_MAX_SLOT     16
+#define TP_RATE_MAX     512           /* 外包增量钳制上限(12位域/报文) */
+#define TP_OFF_MAX      8192          /* 累积位移钳制(约2倍屏宽,防无限增长) */
 
 /* EV_ABS / MT 事件码（与 linux/input-event-codes.h 一致，显式写出避免头文件差异） */
 #define TP_EV_ABS       0x03
 #define TP_ABS_MT_SLOT  0x2f
 #define TP_ABS_MT_X     0x35
 #define TP_ABS_MT_Y     0x36
+#define TP_ABS_MT_TRACKING_ID 0x39    /* MT-B 按下/抬手标记（value=-1=抬手） */
 
 /* 2026-11-29 挂点修正：OPLUS 内核对触摸数据有直通优化，IC 上报绕过 input_event
  * （kprobe 实测注册成功但 pre_handler 永不触发），input_handle_event 才是
@@ -82,6 +85,19 @@ static DEFINE_SPINLOCK(tp_lock);
 static volatile int tp_slot;
 static int tp_pend_y[TP_MAX_SLOT];
 
+/* ---- 外包位移模式状态（2026-11-29：前端算 rate，内核只积分+施加） ----
+ * 游戏转视角吃"相邻报文差值"，恒定偏移只产生一次增量后停摆（拉枪弱根因）。
+ * 所以前端下发"每报文增量 rate"，内核逐报文积分成 offset 再施加，
+ * 每报文都产生增量 → 准星被持续拉动。方向/步长/死区/曲线全在前端，
+ * 以后调拉枪手感只改 gfxserver，不再编译内核。 */
+static volatile int tp_ext_engaged; /* 外包路径接管（最后模式命令生效：TP_EXT 置1 TP_AIM 清0） */
+static volatile int tp_ext_on;      /* 积分开关：0=冻结但继续施加当前 offset（防准星回弹） */
+static volatile int tp_ext_rx;      /* 每报文 X 增量（12 位域，-512..512） */
+static volatile int tp_ext_ry;      /* 每报文 Y 增量 */
+static volatile int tp_ext_noclamp; /* 1=不钳制，允许上报值越出 absinfo 边界 */
+static int tp_off_x[TP_MAX_SLOT];   /* 每 slot 累积位移（12 位域） */
+static int tp_off_y[TP_MAX_SLOT];
+
 /* 像素值 → 12 位域 */
 static inline int tp_px2raw(int px, int min, int max)
 {
@@ -110,12 +126,14 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 	int on, tx, ty, str, rec_on, rec_val, sample;
 	int x0, x1, y0, y1, min, max, cur12;
 	int rx, ry, corr_x = 0, corr_y = 0;
+	int ext_eng, ext_on, erx, ery, noclamp, off;
 
-	if (!tp_aim_on)
+	if (!tp_aim_on && !tp_ext_engaged)
 		return 0;
 	if (type != TP_EV_ABS)
 		return 0;
-	if (code != TP_ABS_MT_SLOT && code != TP_ABS_MT_X && code != TP_ABS_MT_Y)
+	if (code != TP_ABS_MT_SLOT && code != TP_ABS_MT_X && code != TP_ABS_MT_Y &&
+	    code != TP_ABS_MT_TRACKING_ID)
 		return 0;
 	if (!dev)
 		return 0;
@@ -131,10 +149,26 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 	rec_val= tp_recoil_val;
 	sample = tp_sample;
 	x0 = tp_x0; x1 = tp_x1; y0 = tp_y0; y1 = tp_y1;
+	ext_eng = tp_ext_engaged;
+	ext_on  = tp_ext_on;
+	erx     = tp_ext_rx;
+	ery     = tp_ext_ry;
+	noclamp = tp_ext_noclamp;
 
 	if (code == TP_ABS_MT_SLOT) {
 		if (value >= 0 && value < TP_MAX_SLOT)
 			tp_slot = value;
+		spin_unlock_irqrestore(&tp_lock, flags);
+		return 0;
+	}
+
+	/* 抬手：清零该 slot 累积位移（外包冻结语义的自然出口） */
+	if (code == TP_ABS_MT_TRACKING_ID) {
+		if (value == -1 && tp_slot >= 0 && tp_slot < TP_MAX_SLOT) {
+			tp_off_x[tp_slot] = 0;
+			tp_off_y[tp_slot] = 0;
+			tp_pend_y[tp_slot] = 0;
+		}
 		spin_unlock_irqrestore(&tp_lock, flags);
 		return 0;
 	}
@@ -150,11 +184,38 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 	cur12 = tp_px2raw(value, min, max);
 
 	if (code == TP_ABS_MT_X) {
-		/* 区域过滤：X 不在矩形内 → 原样放过 */
+		/* 区域过滤：X 不在矩形内 → 原样放过（按真实手指位置判定，不含 offset） */
 		if (cur12 < x0 || cur12 > x1) {
 			spin_unlock_irqrestore(&tp_lock, flags);
 			return 0;
 		}
+
+		/* 外包路径：积分 rate → 施加 offset。采样间修不适用（积分模型
+		 * 若跳报文施加会打出锯齿抖动），平滑度由前端调 rate 实现。 */
+		if (ext_eng) {
+			int dpx, nv;
+
+			if (ext_on) {
+				off = tp_off_x[tp_slot] + erx;
+				if (off > TP_OFF_MAX) off = TP_OFF_MAX;
+				if (off < -TP_OFF_MAX) off = -TP_OFF_MAX;
+				tp_off_x[tp_slot] = off;
+			} else {
+				off = tp_off_x[tp_slot];
+			}
+			dpx = tp_raw2px_delta(off, min, max);
+			nv = value + dpx;
+			if (!noclamp) {
+				if (nv < min) nv = min;
+				if (nv > max) nv = max;
+			}
+			regs->regs[3] = (long)nv;
+			if (dpx)
+				tp_corr++;
+			spin_unlock_irqrestore(&tp_lock, flags);
+			return 0;
+		}
+
 		/* 采样：每 N 次修正机会只修一次，其余原样通过 */
 		if (++tp_cnt < sample) {
 			spin_unlock_irqrestore(&tp_lock, flags);
@@ -197,6 +258,35 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 			tp_pend_y[tp_slot] = corr_y;
 		}
 	} else {	/* TP_ABS_MT_Y */
+		/* 区域过滤：Y 不在矩形内 → 原样放过（按真实手指位置判定） */
+		if (ext_eng) {
+			int dpy, nv;
+
+			if (cur12 < y0 || cur12 > y1) {
+				spin_unlock_irqrestore(&tp_lock, flags);
+				return 0;
+			}
+			if (ext_on) {
+				off = tp_off_y[tp_slot] + ery;
+				if (off > TP_OFF_MAX) off = TP_OFF_MAX;
+				if (off < -TP_OFF_MAX) off = -TP_OFF_MAX;
+				tp_off_y[tp_slot] = off;
+			} else {
+				off = tp_off_y[tp_slot];
+			}
+			dpy = tp_raw2px_delta(off, min, max);
+			nv = value + dpy;
+			if (!noclamp) {
+				if (nv < min) nv = min;
+				if (nv > max) nv = max;
+			}
+			regs->regs[3] = (long)nv;
+			if (dpy)
+				tp_corr++;
+			spin_unlock_irqrestore(&tp_lock, flags);
+			return 0;
+		}
+
 		corr_y = tp_pend_y[tp_slot];
 		tp_pend_y[tp_slot] = 0;
 		if (!corr_y) {
@@ -260,8 +350,16 @@ void oplus_tp_cal_reset(void)
 	tp_aim_on = 0;
 	tp_recoil_on = 0;
 	tp_cnt = 0;
-	for (i = 0; i < TP_MAX_SLOT; i++)
+	tp_ext_engaged = 0;
+	tp_ext_on = 0;
+	tp_ext_rx = 0;
+	tp_ext_ry = 0;
+	tp_ext_noclamp = 0;
+	for (i = 0; i < TP_MAX_SLOT; i++) {
 		tp_pend_y[i] = 0;
+		tp_off_x[i] = 0;
+		tp_off_y[i] = 0;
+	}
 	spin_unlock_irqrestore(&tp_lock, flags);
 }
 
@@ -322,6 +420,7 @@ int oplus_tp_cal_aim(int enable, int tx, int ty, int strength)
 	if (strength > 100) strength = 100;
 
 	spin_lock_irqsave(&tp_lock, flags);
+	tp_ext_engaged = 0;	/* 最后模式命令生效：TP_AIM 接管时外包路径退出 */
 	tp_aim_on = enable ? 1 : 0;
 	tp_aim_tx = tx;
 	tp_aim_ty = ty;
@@ -329,6 +428,40 @@ int oplus_tp_cal_aim(int enable, int tx, int ty, int strength)
 	if (!enable)
 		tp_cnt = 0;
 	spin_unlock_irqrestore(&tp_lock, flags);
+	return 0;
+}
+
+/* 外包位移模式（2026-11-29）：内核只积分+施加，算法全在前端。
+ * enable=1 每报文 offset+=rate；enable=0 冻结（继续施加防回弹），
+ * 抬手(TRACKING_ID=-1)自动清零。flags bit0=不钳制 bit1=立即清零 offset。 */
+int oplus_tp_cal_ext(int enable, int rx, int ry, int flags)
+{
+	unsigned long fl;
+
+	if (rx < -TP_RATE_MAX) rx = -TP_RATE_MAX;
+	if (rx > TP_RATE_MAX) rx = TP_RATE_MAX;
+	if (ry < -TP_RATE_MAX) ry = -TP_RATE_MAX;
+	if (ry > TP_RATE_MAX) ry = TP_RATE_MAX;
+
+	if (enable && !tp_ok)
+		oplus_tp_cal_init();
+
+	spin_lock_irqsave(&tp_lock, fl);
+	tp_ext_engaged = 1;
+	tp_ext_on = enable ? 1 : 0;
+	tp_ext_rx = rx;
+	tp_ext_ry = ry;
+	tp_ext_noclamp = flags & 1;
+	if (flags & 2) {
+		int i;
+
+		for (i = 0; i < TP_MAX_SLOT; i++) {
+			tp_off_x[i] = 0;
+			tp_off_y[i] = 0;
+			tp_pend_y[i] = 0;
+		}
+	}
+	spin_unlock_irqrestore(&tp_lock, fl);
 	return 0;
 }
 
