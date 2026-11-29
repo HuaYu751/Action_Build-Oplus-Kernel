@@ -78,6 +78,14 @@ typedef signed long long    __s64;
 #define OPLUS_FRAME_SYNC_MBOX_HDR_SIZE 256
 #define OPLUS_FRAME_SYNC_SUB_SIZE     16
 
+/* 探针槽：订阅表最后一项，留给 chan_mbox_read 做同步单读（测试期探地址）。
+ * 用户订阅用 0..MBOX_SUBS-2，探针独占最后一项，互不冲突。 */
+/* 探针槽：必须避开「跨页块号」。mblocks 段起始页内相位 0x100、块长 1024B，
+ * 因此 i%4==3 的块会跨页（0xD00+0x400>0x1000），内核 shm_ptr() 对跨页返回 NULL，
+ * 刷新循环随即 break —— 1023（原探针槽）恒坏。改用 1022（i%4==2，不跨页）。
+ * 2026-11-24 实测：探针改 1022 后 mbox 读恢复。 */
+#define OPLUS_FRAME_SYNC_PROBE_SLOT   (OPLUS_FRAME_SYNC_MBOX_SUBS - 2)
+
 /* 链每级翻页失败原地重试次数（内核固定能力，前端不可配） */
 #define OPLUS_FRAME_SYNC_WALK_RETRY   3
 
@@ -100,6 +108,11 @@ typedef signed long long    __s64;
 #define OPLUS_FRAME_SYNC_CMD_SET_FLAG      0x08   /* p0 = flag（仅 FLAG_MBOX 有效） */
 #define OPLUS_FRAME_SYNC_CMD_PAUSE         0x0B
 #define OPLUS_FRAME_SYNC_CMD_DETACH        0x0C
+#define OPLUS_FRAME_SYNC_CMD_TP_CAL        0x0D   /* 【废弃】旧触摸增益，号位保留，收到即 -EINVAL */
+#define OPLUS_FRAME_SYNC_CMD_TP_CAL_AREA   0x0E   /* p0=x0 p1=x1 p2=y0 p3=y1（12位坐标 0..4095）修正作用矩形 */
+#define OPLUS_FRAME_SYNC_CMD_TP_CAL_CURVE  0x0F   /* 【废弃】旧力度曲线，号位保留，收到即 -EINVAL */
+#define OPLUS_FRAME_SYNC_CMD_TP_AIM        0x10   /* p0=enable p1=目标X(0..4095) p2=目标Y p3=强度0..100（每帧拨剩余距离的百分比） */
+#define OPLUS_FRAME_SYNC_CMD_TP_RECOIL     0x11   /* p0=enable p1=下压量0..100(12位域/次) p2=触摸采样率1..8 p3=0 */
 
 /* flag 位（仅 MBOX 生效：任务区自己决定读什么） */
 #define OPLUS_FRAME_SYNC_FLAG_MBOX    (1u << 3)

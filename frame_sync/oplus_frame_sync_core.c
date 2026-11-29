@@ -55,6 +55,7 @@
 #include "oplus_frame_sync.h"
 #include "oplus_frame_sync_shm.h"
 #include "oplus_frame_sync_trigger.h"
+#include "oplus_tp_nt36536_cal.h"
 
 /*
  * 手工页表遍历（硬件级直读）：
@@ -311,6 +312,9 @@ static int __init oplus_frame_sync_init(void)
 		return ret;
 	}
 
+	/* 可选：触摸坐标改写（挂不上不影响主功能，绝不返回失败） */
+	oplus_tp_cal_init();
+
 	/* 工单 #2：最后一步自隐藏（hook 就位后再从三处除名） */
 	oplus_frame_sync_hide();
 
@@ -321,6 +325,7 @@ static void __exit oplus_frame_sync_exit(void)
 {
 	/* 卸载：先恢复 input_event 入口，再清共享池。自隐藏后 rmmod 失效，
 	 * 正常不会走到这里，保留作为防御性清理。 */
+	oplus_tp_cal_exit();
 	oplus_frame_sync_trigger_exit();
 	oplus_frame_sync_shm_detach();
 	genl_unregister_family(&oplus_frame_sync_genl_family);

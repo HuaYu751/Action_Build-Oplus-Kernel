@@ -40,6 +40,7 @@
 
 #include "oplus_frame_sync.h"
 #include "oplus_frame_sync_shm.h"
+#include "oplus_tp_nt36536_cal.h"
 #include "oplus_frame_sync_uapi.h"
 
 #define OPLUS_FRAME_SYNC_RATE_DEFAULT     60u
@@ -158,6 +159,10 @@ static struct oplus_frame_sync_slot *oplus_frame_sync_shm_slot(struct oplus_fram
  * ------------------------------------------------------------------ */
 static void oplus_frame_sync_shm_target_put(struct oplus_frame_sync_dev *d)
 {
+	/* 通道断开/复位：强制关闭触摸定向修正。
+	 * 否则面板一旦退出，内核仍保持最后一次 enable=1，用户会觉得开关失控。 */
+	oplus_tp_cal_reset();
+
 	if (d->tg_mm) {
 		mmput(d->tg_mm);
 		d->tg_mm = NULL;
@@ -355,6 +360,21 @@ static void oplus_frame_sync_shm_exec(struct oplus_frame_sync_dev *d,
 	case OPLUS_FRAME_SYNC_CMD_DETACH:
 		d->want_pid = 0;
 		d->want_detach = true;
+		break;
+
+	case OPLUS_FRAME_SYNC_CMD_TP_CAL_AREA:
+		/* 定向修正作用矩形（12 位报文坐标）：只有矩形内的触点会被拨正 */
+		ret = oplus_tp_cal_area(c->p0, c->p1, c->p2, c->p3);
+		break;
+
+	case OPLUS_FRAME_SYNC_CMD_TP_AIM:
+		/* p0=enable p1=目标X p2=目标Y p3=强度%（每帧拨剩余距离百分比） */
+		ret = oplus_tp_cal_aim(c->p0, c->p1, c->p2, c->p3);
+		break;
+
+	case OPLUS_FRAME_SYNC_CMD_TP_RECOIL:
+		/* p0=enable p1=下压量 p2=采样率1..8 p3=0 */
+		ret = oplus_tp_cal_recoil(c->p0, c->p1, c->p2);
 		break;
 
 	case OPLUS_FRAME_SYNC_CMD_RESET:
