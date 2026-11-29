@@ -3,65 +3,63 @@
  *
  * 2026-11-29 重写（v2 定向修正）：
  *   废弃旧"滑动增益放大"（手指不动就无效，做不了自瞄）。
- *   新机制：矩形区域内存在手指触点时，把实际上报 X/Y 朝"目标屏幕点"拨正，
+ *   新机制：矩形区域内的手指触点，把实际上报坐标朝"目标屏幕点"拨正，
  *   可叠加开火压枪下压；手指离开矩形 → 原样通过，零行为。
  *   修正模型：out = cur + (目标 - 屏幕中心) × 强度% + 压枪下压
  *             ——每帧把准心朝目标拨"剩余距离"的百分比，接近目标自动收敛。
  *
- * 报文格式依据：反汇编 nvt_get_touch_points（0x234c）实测
- *   点数据 buf+0x34，每点 6 字节：
- *     buf[i+1] = (编号+1)<<3 | (状态+1)
- *     Y = (buf[i+2] << 4) | (buf[i+4] >> 4)
- *     X = (buf[i+3] << 4) | (buf[i+4] & 0x0F)
+ * 挂点：input_event（输入核心层，编进 vmlinux，全机唯一符号）。
+ *   不挂 nvt_get_touch_points 的原因：该符号在 4 个 novatek 触摸模块里都有，
+ *   kallsyms_lookup_name 只命中首个（nt36672c，非本机活跃模块），会挂到死代码。
+ *   input_event 是输入子系统统一入口，任何触摸 IC 的上报都过这里，
+ *   对本机与 6.6 通用版都最稳。
+ *
+ * 坐标域：内核侧拿到的是像素值（input_dev->absinfo[code].minimum/maximum），
+ *   本模块内部统一换算成 12 位域（0..4095，中心 2048）做矩形过滤/目标计算，
+ *   与用户态 ABI（TP_AIM/TP_CAL_AREA/TP_RECOIL 均为 12 位域）保持一致。
  *
  * 安全：
- *   · 找不到目标函数时静默跳过（返回 0），不影响主模块任何功能
+ *   · 挂不上静默跳过（返回 0），不影响主模块任何功能
  *   · 默认关闭，由前端下发 CMD_TP_AIM 才开启
- *   · 只改坐标字节，其余原样
- *   · 目标函数名以异或形式存放，避免明文出现在 strings 输出里
+ *   · 只改 EV_ABS 的 X/Y 值，其余事件原样
+ *   · 目标符号名以异或形式存放，避免明文出现在 strings 输出里
  */
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
-#include <linux/module.h>
+#include <linux/input.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 
 #include "oplus_tp_nt36536_cal.h"
 
-#define TP_PT_BASE      0x34
-#define TP_PT_STRIDE    6
-#define TP_PT_MAX       10
 #define TP_COORD_MAX    4095
 #define TP_CENTER       2048          /* 12 位域屏幕中心（准心） */
 #define TP_DEADZONE     8             /* 目标距准心 < 此值(12位域) 停止修正 */
+#define TP_MAX_SLOT     16
 
-/* 目标模块名 + 函数名（异或 0x5A 存放，运行时还原，避免明文）。
- * 必须按模块精确定位：nvt_get_touch_points 在 4 个 novatek 触摸模块里都有，
- * kallsyms_lookup_name 按名解析只会命中第一个（nt36672c，非本机活跃模块），
- * kprobe 会挂到死代码上导致自瞄无声失效。本机活跃触摸驱动 = nt36536（dmesg 实证）。 */
-static const u8 tp_mod_x[] = {
-	0x35, 0x2A, 0x36, 0x2F, 0x29, 0x05, 0x38, 0x29, 0x2A, 0x05,
-	0x2E, 0x2A, 0x05, 0x34, 0x2E, 0x69, 0x6C, 0x6F, 0x69, 0x6C,
-	0x05, 0x34, 0x35, 0x3C, 0x36, 0x3B, 0x29, 0x32
-};
+/* EV_ABS / MT 事件码（与 linux/input-event-codes.h 一致，显式写出避免头文件差异） */
+#define TP_EV_ABS       0x03
+#define TP_ABS_MT_SLOT  0x2f
+#define TP_ABS_MT_X     0x35
+#define TP_ABS_MT_Y     0x36
+
+/* 目标符号名（异或 0x5A 存放，运行时还原，避免明文）："input_event" */
 static const u8 tp_sym_x[] = {
-	0x34, 0x2C, 0x2E, 0x05, 0x3D, 0x3F, 0x2E, 0x05, 0x2E, 0x35,
-	0x2F, 0x39, 0x32, 0x05, 0x2A, 0x35, 0x33, 0x34, 0x2E, 0x29
+	0x33, 0x34, 0x2A, 0x2F, 0x2E, 0x05, 0x3F, 0x2C, 0x3F, 0x34, 0x2E
 };
 
-static char tp_mod_name[40];
 static char tp_sym_name[32];
 static struct kprobe tp_kp;
 static volatile int tp_ok;
 
-/* ---- 定向修正状态（全部 spinlock 保护） ---- */
+/* ---- 定向修正状态（spinlock 保护） ---- */
 static volatile int tp_aim_on;          /* 定向修正总开关 */
 static volatile int tp_aim_tx;          /* 目标屏幕 X（12 位） */
 static volatile int tp_aim_ty;          /* 目标屏幕 Y（12 位） */
 static volatile int tp_aim_strength;    /* 每帧拨剩余距离 %（0..100） */
 static volatile int tp_recoil_on;       /* 开火压枪开关 */
 static volatile int tp_recoil_val;      /* 每次修正下压量（0..100，12 位域） */
-static volatile int tp_sample = 2;      /* 每 N 份报文修正一次（1..8） */
+static volatile int tp_sample = 2;      /* 每 N 次修正机会修一次（1..8） */
 
 /* 修正作用矩形（12 位报文坐标，默认全屏；前端用 TP_CAL_AREA 下发） */
 static volatile int tp_x0 = 0, tp_x1 = TP_COORD_MAX;
@@ -71,49 +69,47 @@ static int tp_cnt;                      /* 采样计数器 */
 static int tp_hits;
 static DEFINE_SPINLOCK(tp_lock);
 
-static inline int tp_get_x(const u8 *p)
+/* MT-B 协议逐 slot 记录：当前 slot + X 事件给 Y 事件预留的修正量（像素） */
+static volatile int tp_slot;
+static int tp_pend_y[TP_MAX_SLOT];
+
+/* 像素值 → 12 位域 */
+static inline int tp_px2raw(int px, int min, int max)
 {
-	return ((int)p[3] << 4) | ((int)p[4] & 0x0F);
+	long r;
+
+	if (max <= min)
+		return 0;
+	r = (long)(px - min) * TP_COORD_MAX;
+	return (int)(r / (max - min));
 }
 
-static inline int tp_get_y(const u8 *p)
+/* 12 位域 → 像素修正量（先乘 (max-min) 再除 4095，避免丢精度） */
+static inline int tp_raw2px_delta(int raw, int min, int max)
 {
-	return ((int)p[2] << 4) | (((int)p[4] >> 4) & 0x0F);
-}
-
-static inline void tp_set_x(u8 *p, int v)
-{
-	if (v < 0) v = 0;
-	if (v > TP_COORD_MAX) v = TP_COORD_MAX;
-	p[3] = (u8)((v >> 4) & 0xFF);
-	p[4] = (u8)((p[4] & 0xF0) | (v & 0x0F));
-}
-
-static inline void tp_set_y(u8 *p, int v)
-{
-	if (v < 0) v = 0;
-	if (v > TP_COORD_MAX) v = TP_COORD_MAX;
-	p[2] = (u8)((v >> 4) & 0xFF);
-	p[4] = (u8)(((v & 0x0F) << 4) | (p[4] & 0x0F));
+	return (int)((long)raw * (max - min) / TP_COORD_MAX);
 }
 
 static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 {
-	u8 *buf;
-	int cnt, i;
+	struct input_dev *dev = (struct input_dev *)(uintptr_t)regs->regs[0];
+	unsigned int type = (unsigned int)regs->regs[1];
+	unsigned int code = (unsigned int)regs->regs[2];
+	int value = (int)regs->regs[3];
+	struct input_absinfo *ai;
 	unsigned long flags;
 	int on, tx, ty, str, rec_on, rec_val, sample;
-	int x0, x1, y0, y1;
+	int x0, x1, y0, y1, min, max, cur12;
+	int rx, ry, corr_x = 0, corr_y = 0;
 
 	if (!tp_aim_on)
 		return 0;
-
-	buf = (u8 *)(uintptr_t)regs->regs[0];
-	cnt = (int)regs->regs[2];
-	if (!buf || cnt <= 0)
+	if (type != TP_EV_ABS)
 		return 0;
-	if (cnt > TP_PT_MAX)
-		cnt = TP_PT_MAX;
+	if (code != TP_ABS_MT_SLOT && code != TP_ABS_MT_X && code != TP_ABS_MT_Y)
+		return 0;
+	if (!dev)
+		return 0;
 
 	spin_lock_irqsave(&tp_lock, flags);
 	tp_hits++;
@@ -127,27 +123,34 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 	sample = tp_sample;
 	x0 = tp_x0; x1 = tp_x1; y0 = tp_y0; y1 = tp_y1;
 
-	for (i = 0; i < cnt; i++) {
-		u8 *pt = buf + TP_PT_BASE + i * TP_PT_STRIDE;
-		int id = (pt[1] >> 3) - 1;
-		int st = (pt[1] & 0x07) - 1;
-		int x, y, rx, ry;
+	if (code == TP_ABS_MT_SLOT) {
+		if (value >= 0 && value < TP_MAX_SLOT)
+			tp_slot = value;
+		spin_unlock_irqrestore(&tp_lock, flags);
+		return 0;
+	}
 
-		if (id < 0 || id >= TP_PT_MAX)
-			continue;
-		if (st < 0 || st > 1)     /* 0=按下 1=移动/保持；其余（松开/无效）不改 */
-			continue;
+	ai = &dev->absinfo[code];
+	min = ai->minimum;
+	max = ai->maximum;
+	if (max <= min) {
+		spin_unlock_irqrestore(&tp_lock, flags);
+		return 0;
+	}
 
-		x = tp_get_x(pt);
-		y = tp_get_y(pt);
+	cur12 = tp_px2raw(value, min, max);
 
-		/* 区域过滤：不在矩形内的触点原样放过 */
-		if (x < x0 || x > x1 || y < y0 || y > y1)
-			continue;
-
-		/* 采样：每 N 份报文只修第 N 份，其余原样通过 */
-		if (++tp_cnt < sample)
-			continue;
+	if (code == TP_ABS_MT_X) {
+		/* 区域过滤：X 不在矩形内 → 原样放过 */
+		if (cur12 < x0 || cur12 > x1) {
+			spin_unlock_irqrestore(&tp_lock, flags);
+			return 0;
+		}
+		/* 采样：每 N 次修正机会只修一次，其余原样通过 */
+		if (++tp_cnt < sample) {
+			spin_unlock_irqrestore(&tp_lock, flags);
+			return 0;
+		}
 		tp_cnt = 0;
 
 		/* 修正向量 = 目标 - 屏幕中心（12 位域）；死区收敛 */
@@ -159,24 +162,41 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 			ry = 0;
 		}
 
-		/* out = cur + 剩余距离×强度% (+压枪下压)；限幅写回 */
+		corr_x = (int)((long)rx * str / 100);
+		corr_y = (int)((long)ry * str / 100);
+		if (rec_on)
+			corr_y += rec_val;
+
+		/* 转成像素修正量并写回 X */
 		{
-			long mx = (long)rx * str / 100;
-			long my = (long)ry * str / 100;
-			long nx, ny;
+			int dpx = tp_raw2px_delta(corr_x, min, max);
+			int nv = value + dpx;
 
-			if (rec_on)
-				my += rec_val;
+			if (nv < min) nv = min;
+			if (nv > max) nv = max;
+			regs->regs[3] = (long)nv;
+			/* 给紧随其后的 Y 事件预留同款修正（像素域） */
+			tp_pend_y[tp_slot] =
+				tp_raw2px_delta(corr_y, min, max);
+		}
+	} else {	/* TP_ABS_MT_Y */
+		corr_y = tp_pend_y[tp_slot];
+		tp_pend_y[tp_slot] = 0;
+		if (!corr_y) {
+			spin_unlock_irqrestore(&tp_lock, flags);
+			return 0;
+		}
+		/* 区域过滤：Y 不在矩形内 → 原样放过 */
+		if (cur12 < y0 || cur12 > y1) {
+			spin_unlock_irqrestore(&tp_lock, flags);
+			return 0;
+		}
+		{
+			int nv = value + corr_y;
 
-			nx = x + mx;
-			ny = y + my;
-			if (nx < 0) nx = 0;
-			if (nx > TP_COORD_MAX) nx = TP_COORD_MAX;
-			if (ny < 0) ny = 0;
-			if (ny > TP_COORD_MAX) ny = TP_COORD_MAX;
-
-			tp_set_x(pt, (int)nx);
-			tp_set_y(pt, (int)ny);
+			if (nv < min) nv = min;
+			if (nv > max) nv = max;
+			regs->regs[3] = (long)nv;
 		}
 	}
 
@@ -188,38 +208,14 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 int oplus_tp_cal_init(void)
 {
 	int i;
-	struct module *mod;
-	unsigned long addr = 0;
 
-	for (i = 0; i < (int)sizeof(tp_mod_x); i++)
-		tp_mod_name[i] = (char)(tp_mod_x[i] ^ 0x5A);
-	tp_mod_name[sizeof(tp_mod_x)] = '\0';
 	for (i = 0; i < (int)sizeof(tp_sym_x); i++)
 		tp_sym_name[i] = (char)(tp_sym_x[i] ^ 0x5A);
 	tp_sym_name[sizeof(tp_sym_x)] = '\0';
 
-	/* 在目标模块的完整符号表里精确定位函数地址。
-	 * 不用 kallsyms_lookup_name / kallsyms_on_each_symbol：
-	 * nvt_get_touch_points 在 4 个 novatek 触摸模块里都有，按名解析只会命中
-	 * 首个（nt36672c，非本机活跃模块），kprobe 会挂到死代码上导致自瞄无声失效。
-	 * find_module 按名锁定模块（本机活跃触摸驱动 = nt36536，dmesg 实证），
-	 * 再扫 mod->symtab（含本地符号）得到唯一地址。
-	 * 触摸驱动若比本模块晚加载，这里 mod 为 NULL，由 TP_AIM 开启时重试。 */
-	mod = find_module(tp_mod_name);
-	if (!mod)
-		return 0;
-	for (i = 0; i < mod->num_symtab; i++) {
-		if (mod->symtab[i].name &&
-		    strcmp(mod->symtab[i].name, tp_sym_name) == 0) {
-			addr = mod->symtab[i].value;
-			break;
-		}
-	}
-	if (!addr)
-		return 0;
-
+	/* input_event 是 vmlinux 唯一符号，直接按名解析即可 */
 	memset(&tp_kp, 0, sizeof(tp_kp));
-	tp_kp.addr = (kprobe_opcode_t *)addr;
+	tp_kp.symbol_name = tp_sym_name;
 	tp_kp.pre_handler = tp_event_pre;
 
 	if (register_kprobe(&tp_kp) != 0)
@@ -241,11 +237,14 @@ void oplus_tp_cal_exit(void)
 void oplus_tp_cal_reset(void)
 {
 	unsigned long flags;
+	int i;
 
 	spin_lock_irqsave(&tp_lock, flags);
 	tp_aim_on = 0;
 	tp_recoil_on = 0;
 	tp_cnt = 0;
+	for (i = 0; i < TP_MAX_SLOT; i++)
+		tp_pend_y[i] = 0;
 	spin_unlock_irqrestore(&tp_lock, flags);
 }
 
@@ -278,7 +277,7 @@ int oplus_tp_cal_aim(int enable, int tx, int ty, int strength)
 {
 	unsigned long flags;
 
-	/* 首次开启时若还没挂上（触摸驱动可能比本模块晚加载），再试一次 */
+	/* 首次开启时若还没挂上（输入核心不可能缺失，仅为防御），再试一次 */
 	if (enable && !tp_ok)
 		oplus_tp_cal_init();
 
