@@ -15,6 +15,9 @@ void oplus_tp_cal_reset(void);
 
 int  oplus_tp_cal_hits(void);
 
+/* 诊断（TP_STATUS 命令）：(tp_ok<<16)|(aim_on<<8)|(hits&0xFF) */
+int  oplus_tp_cal_state(void);
+
 /* 修正作用矩形（12 位报文坐标 0..4095）：只有矩形内的触点会被修正 */
 int  oplus_tp_cal_area(int x0, int x1, int y0, int y1);
 
