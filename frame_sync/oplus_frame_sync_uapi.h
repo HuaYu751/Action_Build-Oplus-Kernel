@@ -113,6 +113,7 @@ typedef signed long long    __s64;
 #define OPLUS_FRAME_SYNC_CMD_TP_CAL_CURVE  0x0F   /* 【废弃】旧力度曲线，号位保留，收到即 -EINVAL */
 #define OPLUS_FRAME_SYNC_CMD_TP_AIM        0x10   /* p0=enable p1=目标X(0..4095) p2=目标Y p3=强度0..100（每帧拨剩余距离的百分比） */
 #define OPLUS_FRAME_SYNC_CMD_TP_RECOIL     0x11   /* p0=enable p1=下压量0..100(12位域/次) p2=触摸采样率1..8 p3=0 */
+#define OPLUS_FRAME_SYNC_CMD_TP_STATUS     0x12   /* 诊断：result=(tp_ok<<16)|(aim_on<<8)|(hits&0xFF)（2026-11-29） */
 
 /* flag 位（仅 MBOX 生效：任务区自己决定读什么） */
 #define OPLUS_FRAME_SYNC_FLAG_MBOX    (1u << 3)
