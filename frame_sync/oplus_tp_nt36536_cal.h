@@ -28,3 +28,10 @@ int  oplus_tp_cal_aim(int enable, int tx, int ty, int strength);
 /* 压枪与采样率：enable=开火期间持续下压开关；val=每次修正下压量(0..100,12位域)；
  * sample=每 N 份触摸报文修正一次 1..8（1=每报文都修最跟手，8=最平滑） */
 int  oplus_tp_cal_recoil(int enable, int val, int sample);
+
+/* 【外包模式 2026-11-29】X/Y 位移决策整体外包给前端，内核纯执行：
+ * enable=1 开始积分（每报文 offset+=rate）；enable=0 冻结（继续施加当前 offset
+ * 防准星回弹，抬手自动清零）。rx/ry=每报文增量（12位域，-512..512，有符号）。
+ * flags：bit0=不钳制（允许上报值越出 absinfo 边界）；bit1=立即清零 offset。
+ * 收到本命令后外包路径接管 hook（最后模式命令生效），TP_AIM 重新接管用 oplus_tp_cal_aim。 */
+int  oplus_tp_cal_ext(int enable, int rx, int ry, int flags);
