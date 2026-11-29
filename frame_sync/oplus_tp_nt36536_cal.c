@@ -43,9 +43,14 @@
 #define TP_ABS_MT_X     0x35
 #define TP_ABS_MT_Y     0x36
 
-/* 目标符号名（异或 0x5A 存放，运行时还原，避免明文）："input_event" */
+/* 2026-11-29 挂点修正：OPLUS 内核对触摸数据有直通优化，IC 上报绕过 input_event
+ * （kprobe 实测注册成功但 pre_handler 永不触发），input_handle_event 才是
+ * 触摸数据必经的总闸（注入/按键/触摸所有 EV_ABS 都过它）。
+ * 函数签名与 input_event 完全一致：(dev, type, code, value)。
+ * 目标符号名（异或 0x5A 存放，运行时还原，避免明文）："input_handle_event" */
 static const u8 tp_sym_x[] = {
-	0x33, 0x34, 0x2A, 0x2F, 0x2E, 0x05, 0x3F, 0x2C, 0x3F, 0x34, 0x2E
+	0x33, 0x34, 0x2A, 0x2F, 0x2E, 0x05, 0x32, 0x3B, 0x34,
+	0x3E, 0x36, 0x2F, 0x05, 0x2F, 0x2C, 0x2F, 0x34, 0x2E
 };
 
 static char tp_sym_name[32];
@@ -251,6 +256,18 @@ void oplus_tp_cal_reset(void)
 int oplus_tp_cal_hits(void)
 {
 	return tp_hits;
+}
+
+/* 2026-11-29 诊断接口：TP_STATUS 命令用。返回 (tp_ok<<16)|(tp_aim_on<<8)|tp_cnt 状态位 */
+int oplus_tp_cal_state(void)
+{
+	unsigned long flags;
+	int on;
+
+	spin_lock_irqsave(&tp_lock, flags);
+	on = tp_aim_on;
+	spin_unlock_irqrestore(&tp_lock, flags);
+	return (tp_ok << 16) | (on << 8) | (tp_hits & 0xFF);
 }
 
 int oplus_tp_cal_area(int x0, int x1, int y0, int y1)
