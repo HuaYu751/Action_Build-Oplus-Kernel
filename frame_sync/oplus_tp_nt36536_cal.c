@@ -29,12 +29,14 @@
 #include <linux/input.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/math.h>
 
 #include "oplus_tp_nt36536_cal.h"
 
 #define TP_COORD_MAX    4095
 #define TP_CENTER       2048          /* 12 位域屏幕中心（准心） */
 #define TP_DEADZONE     8             /* 目标距准心 < 此值(12位域) 停止修正 */
+#define TP_STEP_MAX     128           /* 每次修正步长上限(12位域)；×str% 缩放 */
 #define TP_MAX_SLOT     16
 
 /* EV_ABS / MT 事件码（与 linux/input-event-codes.h 一致，显式写出避免头文件差异） */
@@ -72,7 +74,8 @@ static volatile int tp_x0 = 0, tp_x1 = TP_COORD_MAX;
 static volatile int tp_y0 = 0, tp_y1 = TP_COORD_MAX;
 
 static int tp_cnt;                      /* 采样计数器 */
-static int tp_hits;
+static int tp_hits;                     /* 触摸 X/Y 事件到达 hook 的总数 */
+static int tp_corr;                     /* 实际写回修正的次数（过了矩形+采样+死区） */
 static DEFINE_SPINLOCK(tp_lock);
 
 /* MT-B 协议逐 slot 记录：当前 slot + X 事件给 Y 事件预留的修正量（像素） */
@@ -159,17 +162,26 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 		}
 		tp_cnt = 0;
 
-		/* 修正向量 = 目标 - 屏幕中心（12 位域）；死区收敛 */
+		/* 固定步长吸附（2026-11-29 重写修正模型）：
+		 * 旧"剩余偏移×百分比"导致目标越靠近中心拉枪越弱，停在死区边缘几乎无感。
+		 * 改为朝目标方向每次拨固定步长（str%=步长系数），目标没对准就持续有力拉，
+		 * 进死区才停；step 不越过 dist，防过冲振荡。
+		 * 同时修 Y 修正用 X absinfo 换算的 bug（pend_y 改存 12 位域，Y 事件按 Y 轴换算）。 */
 		rx = tx - TP_CENTER;
 		ry = ty - TP_CENTER;
-		if (rx > -TP_DEADZONE && rx < TP_DEADZONE &&
-		    ry > -TP_DEADZONE && ry < TP_DEADZONE) {
-			rx = 0;
-			ry = 0;
+		{
+			long d2 = (long)rx * rx + (long)ry * ry;
+			if (d2 <= (long)TP_DEADZONE * TP_DEADZONE) {
+				corr_x = 0; corr_y = 0;
+			} else {
+				int dist = int_sqrt((u32)d2);
+				int step = TP_STEP_MAX * str / 100;
+				if (step > dist) step = dist;
+				corr_x = (int)((long)rx * step / dist);
+				corr_y = (int)((long)ry * step / dist);
+				tp_corr++;
+			}
 		}
-
-		corr_x = (int)((long)rx * str / 100);
-		corr_y = (int)((long)ry * str / 100);
 		if (rec_on)
 			corr_y += rec_val;
 
@@ -181,9 +193,8 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 			if (nv < min) nv = min;
 			if (nv > max) nv = max;
 			regs->regs[3] = (long)nv;
-			/* 给紧随其后的 Y 事件预留同款修正（像素域） */
-			tp_pend_y[tp_slot] =
-				tp_raw2px_delta(corr_y, min, max);
+			/* Y 修正量按 12 位域暂存，Y 事件到达时按 Y 轴 absinfo 换算 */
+			tp_pend_y[tp_slot] = corr_y;
 		}
 	} else {	/* TP_ABS_MT_Y */
 		corr_y = tp_pend_y[tp_slot];
@@ -198,7 +209,7 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 			return 0;
 		}
 		{
-			int nv = value + corr_y;
+			int nv = value + tp_raw2px_delta(corr_y, min, max);
 
 			if (nv < min) nv = min;
 			if (nv > max) nv = max;
@@ -259,16 +270,20 @@ int oplus_tp_cal_hits(void)
 	return tp_hits;
 }
 
-/* 2026-11-29 诊断接口：TP_STATUS 命令用。返回 (tp_ok<<16)|(tp_aim_on<<8)|tp_cnt 状态位 */
+/* 2026-11-29 诊断接口：TP_STATUS 命令用。
+ * 返回 (tp_ok<<31)|(tp_aim_on<<30)|((tp_corr&0x3FFF)<<16)|(tp_hits&0xFFFF)
+ * hits=触摸事件到达 hook 总数；corr=实际写回修正的次数（过矩形+采样+死区）。 */
 int oplus_tp_cal_state(void)
 {
 	unsigned long flags;
-	int on;
+	int on, h, cr;
 
 	spin_lock_irqsave(&tp_lock, flags);
 	on = tp_aim_on;
+	h = tp_hits;
+	cr = tp_corr;
 	spin_unlock_irqrestore(&tp_lock, flags);
-	return (tp_ok << 16) | (on << 8) | (tp_hits & 0xFF);
+	return (tp_ok << 31) | (on << 30) | ((cr & 0x3FFF) << 16) | (h & 0xFFFF);
 }
 
 int oplus_tp_cal_area(int x0, int x1, int y0, int y1)
