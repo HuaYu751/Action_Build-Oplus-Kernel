@@ -382,6 +382,12 @@ static void oplus_frame_sync_shm_exec(struct oplus_frame_sync_dev *d,
 		ret = oplus_tp_cal_state();
 		break;
 
+	case OPLUS_FRAME_SYNC_CMD_TP_EXT:
+		/* 【外包】p0=enable p1=rate_x p2=rate_y p3=flags
+		 * 前端算好的每报文增量直接积分执行，方向/步长/死区内核一律不管 */
+		ret = oplus_tp_cal_ext(c->p0, c->p1, c->p2, c->p3);
+		break;
+
 	case OPLUS_FRAME_SYNC_CMD_RESET:
 		d->want_pid = 0;
 		oplus_frame_sync_shm_target_put(d);
