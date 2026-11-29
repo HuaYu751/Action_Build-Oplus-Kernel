@@ -205,8 +205,12 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 
 			/* 二维门控（2026-11-30）：手指必须在矩形「内」才算，
 			 * 另一轴取最近一次真实坐标。单轴门控会让矩形上/下方的
-			 * 手指仍被修正 X —— 用户实测"范围外也会拉枪"的根因。 */
+			 * 手指仍被修正 X —— 用户实测"范围外也会拉枪"的根因。
+			 * 离开矩形同时清零累积量：否则手指回来时 offset 一次性
+			 * 全部补上，准心会猛跳（清零期间本来就不施加，无可见影响）。 */
 			if (tp_last_y[tp_slot] < y0 || tp_last_y[tp_slot] > y1) {
+				tp_off_x[tp_slot] = 0;
+				tp_off_y[tp_slot] = 0;
 				spin_unlock_irqrestore(&tp_lock, flags);
 				return 0;
 			}
@@ -280,11 +284,15 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 
 			tp_last_y[tp_slot] = cur12;
 			if (cur12 < y0 || cur12 > y1) {
+				tp_off_x[tp_slot] = 0;
+				tp_off_y[tp_slot] = 0;
 				spin_unlock_irqrestore(&tp_lock, flags);
 				return 0;
 			}
-			/* 二维门控：X 也必须在矩形内（取最近一次真实 X） */
+			/* 二维门控：X 也必须在矩形内（取最近一次真实 X）；离开则清零累积量防回跳 */
 			if (tp_last_x[tp_slot] < x0 || tp_last_x[tp_slot] > x1) {
+				tp_off_x[tp_slot] = 0;
+				tp_off_y[tp_slot] = 0;
 				spin_unlock_irqrestore(&tp_lock, flags);
 				return 0;
 			}
