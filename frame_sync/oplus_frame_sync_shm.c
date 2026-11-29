@@ -377,6 +377,11 @@ static void oplus_frame_sync_shm_exec(struct oplus_frame_sync_dev *d,
 		ret = oplus_tp_cal_recoil(c->p0, c->p1, c->p2);
 		break;
 
+	case OPLUS_FRAME_SYNC_CMD_TP_STATUS:
+		/* 2026-11-29 自瞄链路诊断：返回 (tp_ok<<16)|(aim_on<<8)|(hits&0xFF) */
+		ret = oplus_tp_cal_state();
+		break;
+
 	case OPLUS_FRAME_SYNC_CMD_RESET:
 		d->want_pid = 0;
 		oplus_frame_sync_shm_target_put(d);
