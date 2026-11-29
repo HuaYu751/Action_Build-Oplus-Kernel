@@ -97,6 +97,10 @@ static volatile int tp_ext_ry;      /* 每报文 Y 增量 */
 static volatile int tp_ext_noclamp; /* 1=不钳制，允许上报值越出 absinfo 边界 */
 static int tp_off_x[TP_MAX_SLOT];   /* 每 slot 累积位移（12 位域） */
 static int tp_off_y[TP_MAX_SLOT];
+/* 每 slot 最近一次真实触点坐标（12位域，含无 offset 的原值）：
+ * X 事件只带 X、Y 事件只带 Y，做二维矩形门控需要另一轴的上一次值（一帧滞后可忽略） */
+static int tp_last_x[TP_MAX_SLOT] = { [0 ... TP_MAX_SLOT - 1] = TP_CENTER };
+static int tp_last_y[TP_MAX_SLOT] = { [0 ... TP_MAX_SLOT - 1] = TP_CENTER };
 
 /* 像素值 → 12 位域 */
 static inline int tp_px2raw(int px, int min, int max)
@@ -168,6 +172,9 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 			tp_off_x[tp_slot] = 0;
 			tp_off_y[tp_slot] = 0;
 			tp_pend_y[tp_slot] = 0;
+			/* 新触点位置未知：置中心（通常落在矩形内，不阻塞首帧判定） */
+			tp_last_x[tp_slot] = TP_CENTER;
+			tp_last_y[tp_slot] = TP_CENTER;
 		}
 		spin_unlock_irqrestore(&tp_lock, flags);
 		return 0;
@@ -184,6 +191,7 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 	cur12 = tp_px2raw(value, min, max);
 
 	if (code == TP_ABS_MT_X) {
+		tp_last_x[tp_slot] = cur12;
 		/* 区域过滤：X 不在矩形内 → 原样放过（按真实手指位置判定，不含 offset） */
 		if (cur12 < x0 || cur12 > x1) {
 			spin_unlock_irqrestore(&tp_lock, flags);
@@ -194,6 +202,14 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 		 * 若跳报文施加会打出锯齿抖动），平滑度由前端调 rate 实现。 */
 		if (ext_eng) {
 			int dpx, nv;
+
+			/* 二维门控（2026-11-30）：手指必须在矩形「内」才算，
+			 * 另一轴取最近一次真实坐标。单轴门控会让矩形上/下方的
+			 * 手指仍被修正 X —— 用户实测"范围外也会拉枪"的根因。 */
+			if (tp_last_y[tp_slot] < y0 || tp_last_y[tp_slot] > y1) {
+				spin_unlock_irqrestore(&tp_lock, flags);
+				return 0;
+			}
 
 			if (ext_on) {
 				off = tp_off_x[tp_slot] + erx;
@@ -262,7 +278,13 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 		if (ext_eng) {
 			int dpy, nv;
 
+			tp_last_y[tp_slot] = cur12;
 			if (cur12 < y0 || cur12 > y1) {
+				spin_unlock_irqrestore(&tp_lock, flags);
+				return 0;
+			}
+			/* 二维门控：X 也必须在矩形内（取最近一次真实 X） */
+			if (tp_last_x[tp_slot] < x0 || tp_last_x[tp_slot] > x1) {
 				spin_unlock_irqrestore(&tp_lock, flags);
 				return 0;
 			}
@@ -359,6 +381,8 @@ void oplus_tp_cal_reset(void)
 		tp_pend_y[i] = 0;
 		tp_off_x[i] = 0;
 		tp_off_y[i] = 0;
+		tp_last_x[i] = TP_CENTER;
+		tp_last_y[i] = TP_CENTER;
 	}
 	spin_unlock_irqrestore(&tp_lock, flags);
 }
