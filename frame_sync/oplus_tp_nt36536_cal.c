@@ -22,6 +22,8 @@
  */
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
+#include <linux/kallsyms.h>
+#include <linux/module.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 
@@ -34,15 +36,43 @@
 #define TP_CENTER       2048          /* 12 位域屏幕中心（准心） */
 #define TP_DEADZONE     8             /* 目标距准心 < 此值(12位域) 停止修正 */
 
-/* 目标符号名（异或 0x5A 存放，运行时还原，避免明文） */
+/* 目标模块名 + 函数名（异或 0x5A 存放，运行时还原，避免明文）。
+ * 必须按模块精确定位：nvt_get_touch_points 在 4 个 novatek 触摸模块里都有，
+ * kallsyms_lookup_name 按名解析只会命中第一个（nt36672c，非本机活跃模块），
+ * kprobe 会挂到死代码上导致自瞄无声失效。本机活跃触摸驱动 = nt36536（dmesg 实证）。 */
+static const u8 tp_mod_x[] = {
+	0x35, 0x2A, 0x36, 0x2F, 0x29, 0x05, 0x38, 0x29, 0x2A, 0x05,
+	0x2E, 0x2A, 0x05, 0x34, 0x2E, 0x69, 0x6C, 0x6F, 0x69, 0x6C,
+	0x05, 0x34, 0x35, 0x3C, 0x36, 0x3B, 0x29, 0x32
+};
 static const u8 tp_sym_x[] = {
 	0x34, 0x2C, 0x2E, 0x05, 0x3D, 0x3F, 0x2E, 0x05, 0x2E, 0x35,
 	0x2F, 0x39, 0x32, 0x05, 0x2A, 0x35, 0x33, 0x34, 0x2E, 0x29
 };
 
+static char tp_mod_name[40];
 static char tp_sym_name[32];
 static struct kprobe tp_kp;
 static volatile int tp_ok;
+
+struct tp_sym_look {
+	const char *mod;
+	const char *sym;
+	unsigned long addr;
+};
+
+static int tp_sym_cb(void *data, const char *name, struct module *mod,
+		     unsigned long addr)
+{
+	struct tp_sym_look *l = data;
+
+	if (mod && mod->name && name &&
+	    strcmp(name, l->sym) == 0 && strcmp(mod->name, l->mod) == 0) {
+		l->addr = addr;
+		return 1;	/* 命中即停 */
+	}
+	return 0;
+}
 
 /* ---- 定向修正状态（全部 spinlock 保护） ---- */
 static volatile int tp_aim_on;          /* 定向修正总开关 */
@@ -178,15 +208,27 @@ static int tp_event_pre(struct kprobe *p, struct pt_regs *regs)
 int oplus_tp_cal_init(void)
 {
 	int i;
+	struct tp_sym_look look;
 
+	for (i = 0; i < (int)sizeof(tp_mod_x); i++)
+		tp_mod_name[i] = (char)(tp_mod_x[i] ^ 0x5A);
+	tp_mod_name[sizeof(tp_mod_x)] = '\0';
 	for (i = 0; i < (int)sizeof(tp_sym_x); i++)
 		tp_sym_name[i] = (char)(tp_sym_x[i] ^ 0x5A);
 	tp_sym_name[sizeof(tp_sym_x)] = '\0';
 
-	/* 不依赖 kallsyms_lookup_name（GKI 常不导出）：
-	 * 直接由 register_kprobe 内部解析符号名，失败即静默跳过。 */
+	/* 在指定模块内精确解析符号地址（kallsyms_lookup_name 只给首个匹配，
+	 * 4 个 novatek 模块重名时会挂错模块；回调里用模块名过滤保证唯一）。
+	 * 触摸驱动若比本模块晚加载，这里 addr=0，由 TP_AIM 开启时重试。 */
+	look.mod = tp_mod_name;
+	look.sym = tp_sym_name;
+	look.addr = 0;
+	kallsyms_on_each_symbol(tp_sym_cb, &look);
+	if (!look.addr)
+		return 0;
+
 	memset(&tp_kp, 0, sizeof(tp_kp));
-	tp_kp.symbol_name = tp_sym_name;
+	tp_kp.addr = (kprobe_opcode_t *)look.addr;
 	tp_kp.pre_handler = tp_event_pre;
 
 	if (register_kprobe(&tp_kp) != 0)
